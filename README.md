@@ -141,7 +141,7 @@ A run that GitHub created counts as the backfill. If GitHub created no run, Chro
 
 Chronicle reads `on.schedule` from the workflow file on the default branch.
 It accepts GitHub's cron format: five fields with `*`, `,`, `-`, `/`, and month and weekday names.
-It ignores a workflow whose cron runs more often than every 5 minutes, because GitHub does not run those either.
+It skips a workflow whose cron asks for runs less than 5 minutes apart and logs a warning. GitHub never runs a workflow more often than every 5 minutes, so Chronicle would otherwise dispatch every minute.
 
 Each entry's `timezone` applies to that entry.
 When a time does not exist because clocks move forward, the slot is at the moment of the change, as GitHub documents.

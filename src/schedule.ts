@@ -8,7 +8,6 @@ import { type Millis, Slot } from "./domain.ts"
 type WallMillis = Brand.Branded<number, "WallMillis">
 
 interface CronEntry {
-  readonly expression: string
   readonly zone: string
   readonly wall: Cron.Cron
 }
@@ -62,14 +61,14 @@ const parseEntry = (item: unknown): Result.Result<CronEntry, ScheduleError> => {
   if (Result.isFailure(parsed)) return fail(`cron "${expression}" is invalid: ${parsed.failure.message}`)
   const wall = parsed.success
   if (shortestGapMinutes(wall) < GITHUB_MIN_INTERVAL_MINUTES) {
-    return fail(`cron "${expression}" runs more often than every ${GITHUB_MIN_INTERVAL_MINUTES} minutes, which GitHub does not run`)
+    return fail(`cron "${expression}" asks for runs less than ${GITHUB_MIN_INTERVAL_MINUTES} minutes apart, and GitHub never runs that often`)
   }
   try {
     Cron.next(wall, 0)
   } catch {
     return fail(`cron "${expression}" never fires`)
   }
-  return Result.succeed({ expression, zone, wall })
+  return Result.succeed({ zone, wall })
 }
 
 // Effect Cron represents a `*` field as an empty set.
