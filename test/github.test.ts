@@ -4,7 +4,7 @@ import { Effect, Layer, Redacted, Result } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { defaultTiming, parseTarget, Settings } from "../src/config.ts"
 import { RunId } from "../src/domain.ts"
-import { appJwt, GitHub, type GitHubShape } from "../src/github.ts"
+import { appJwt, CommentId, GitHub, type GitHubShape, IssueNumber } from "../src/github.ts"
 
 const target = Result.getOrThrow(parseTarget("d0lim/billing/sync.yml"))
 
@@ -154,5 +154,57 @@ describe("reads", () => {
     const gh = serve(() => (calls++ === 0 ? new Response("oops", { status: 502 }) : Response.json([])))
     expect(await gh.run((g) => g.issues(target.repo, "chronicle-ledger"))).toEqual([])
     expect(calls).toBe(2)
+  })
+})
+
+describe("reads after this process's own writes", () => {
+  const staleGitHub = () =>
+    serve((req, url) => {
+      if (req.method === "POST" && url.pathname.endsWith("/dispatches")) {
+        return Response.json({ workflow_run_id: 77, run_url: "x", html_url: "https://github.com/d0lim/billing/actions/runs/77" })
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/issues")) return Response.json({ number: 5 }, { status: 201 })
+      if (req.method === "POST" && url.pathname.endsWith("/comments")) return Response.json({ id: 900 }, { status: 201 })
+      if (req.method === "PATCH") return Response.json({ id: 901 })
+      if (url.pathname.endsWith("/runs")) return Response.json({ workflow_runs: [] })
+      if (url.pathname.endsWith("/issues/5/comments")) {
+        return Response.json([{ id: 901, body: "old body", user: { login: "chronicle-bot" } }])
+      }
+      return Response.json([])
+    })
+
+  test("a dispatched run shows up even when GitHub's run list lags", async () => {
+    const gh = staleGitHub()
+    const runs = await gh.run((g) => Effect.andThen(g.dispatch(target), g.runs(target, 0)))
+    expect(runs).toEqual([
+      expect.objectContaining({ id: RunId(77), url: "https://github.com/d0lim/billing/actions/runs/77", origin: "chronicle" }),
+    ])
+  })
+
+  test("a created ledger issue shows up even when GitHub's issue list lags", async () => {
+    const gh = staleGitHub()
+    const issues = await gh.run((g) =>
+      Effect.andThen(
+        g.createIssue(target.repo, { title: "Chronicle ledger: sync.yml", body: "marker", labels: ["chronicle-ledger"] }),
+        g.issues(target.repo, "chronicle-ledger"),
+      ),
+    )
+    expect(issues).toEqual([{ number: IssueNumber(5), body: "marker", mine: true }])
+  })
+
+  test("created and edited comments read back with the bodies just written", async () => {
+    const gh = staleGitHub()
+    const comments = await gh.run((g) =>
+      Effect.gen(function* () {
+        const issue = yield* g.createIssue(target.repo, { title: "t", body: "b", labels: ["chronicle-ledger"] })
+        yield* g.createComment(target.repo, issue, "new day")
+        yield* g.updateComment(target.repo, CommentId(901), "old body\n- appended")
+        return yield* g.comments(target.repo, issue, 0)
+      }),
+    )
+    expect(comments.map((c) => [c.id, c.body])).toEqual([
+      [CommentId(901), "old body\n- appended"],
+      [CommentId(900), "new day"],
+    ])
   })
 })
