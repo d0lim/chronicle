@@ -57,6 +57,10 @@ const REQUEST_TIMEOUT = "30 seconds"
 const TOKEN_REFRESH_MARGIN = 5 * 60_000
 const CACHE_IDLE_LIMIT = 2 * 3_600_000
 const ERROR_MESSAGE_LIMIT = 500
+// GitHub served a list that missed an issue created three seconds earlier (sandbox, 2026-12-08), so
+// lists can lag behind writes. Reads merge this process's own writes for a while; restarts fall
+// back to GitHub alone, which by then has caught up.
+const OWN_WRITE_TTL = 10 * 60_000
 
 export const appJwt = (appId: string, privateKeyPem: string, now: Millis): string => {
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url")
@@ -147,6 +151,7 @@ const make = Effect.gen(function* () {
   const { auth, apiUrl } = yield* Settings
   const client = yield* HttpClient.HttpClient
   const etags = new Map<string, { etag: string; page: Page; usedAt: number }>()
+  const own = ownWrites()
 
   const exchange: Exchange = (op, method, url, authorization, options = {}) => {
     let request = HttpClientRequest.make(method)(url.startsWith("http") ? url : `${apiUrl}${url}`, {
@@ -260,10 +265,12 @@ const make = Effect.gen(function* () {
         const login = yield* credentials.login
         const url = `${workflowUrl(target)}/runs?${new URLSearchParams({ created: `>=${isoSeconds(since)}`, per_page: "100" })}`
         const runs = yield* getPages("runs", target.repo, url, (text) => Effect.map(decode(WireRuns, "runs")(text), (p) => p.workflow_runs))
-        return runs.flatMap((r): Array<Run> => {
+        const listed = runs.flatMap((r): Array<Run> => {
           const origin = r.event === "schedule" ? "schedule" : r.event === "workflow_dispatch" && r.actor?.login === login ? "chronicle" : undefined
           return origin ? [{ id: RunId(r.id), url: r.html_url, createdAt: Date.parse(r.created_at), origin }] : []
         })
+        const mine = (yield* own.runs(target)).filter((r) => r.createdAt >= since)
+        return mergeBy(listed, mine, (r) => r.id)
       }),
 
     dispatch: (target) =>
@@ -275,6 +282,12 @@ const make = Effect.gen(function* () {
         })
         if (res.status === 200) {
           const created = yield* decode(WireDispatch, "dispatch")(res.text)
+          yield* own.addRun(target, {
+            id: RunId(created.workflow_run_id),
+            url: created.html_url,
+            createdAt: yield* Clock.currentTimeMillis,
+            origin: "chronicle",
+          })
           return { _tag: "Created", run: { id: RunId(created.workflow_run_id), url: created.html_url } } as const
         }
         // 401 and rate limiting say nothing about the workflow, so they stay retryable on the next tick.
@@ -289,15 +302,21 @@ const make = Effect.gen(function* () {
         const login = yield* credentials.login
         const url = `${base(repo)}/issues?${new URLSearchParams({ labels: label, state: "all", per_page: "100" })}`
         const issues = yield* getPages("issues", repo, url, decode(Schema.Array(WireIssue), "issues"))
-        return issues
+        const listed = issues
           .filter((i) => i.pull_request === undefined)
-          .map((i) => ({ number: IssueNumber(i.number), body: i.body ?? "", mine: i.user?.login === login }))
+          .map((i): Issue => ({ number: IssueNumber(i.number), body: i.body ?? "", mine: i.user?.login === login }))
+        return mergeBy(listed, yield* own.issues(repo, label), (i) => i.number)
       }),
 
     createIssue: (repo, issue) =>
       send("createIssue", repo, "POST", `${base(repo)}/issues`, issue, 201).pipe(
         Effect.flatMap(decode(WireIssueCreated, "createIssue")),
         Effect.map((i) => IssueNumber(i.number)),
+        Effect.tap((number) =>
+          Effect.forEach(issue.labels, (label) => own.addIssue(repo, label, { number, body: issue.body, mine: true }), {
+            discard: true,
+          }),
+        ),
       ),
 
     comments: (repo, issue, since) =>
@@ -305,21 +324,74 @@ const make = Effect.gen(function* () {
         const login = yield* credentials.login
         const url = `${base(repo)}/issues/${issue}/comments?${new URLSearchParams({ since: isoSeconds(since), per_page: "100" })}`
         const comments = yield* getPages("comments", repo, url, decode(Schema.Array(WireComment), "comments"))
-        return comments.map((c) => ({ id: CommentId(c.id), body: c.body, mine: c.user?.login === login }))
+        const listed = comments.map((c): Comment => ({ id: CommentId(c.id), body: c.body, mine: c.user?.login === login }))
+        return yield* own.comments(repo, issue, listed)
       }),
 
     createComment: (repo, issue, body) =>
       send("createComment", repo, "POST", `${base(repo)}/issues/${issue}/comments`, { body }, 201).pipe(
         Effect.flatMap(decode(WireCreated, "createComment")),
         Effect.map((c) => CommentId(c.id)),
+        Effect.tap((id) => own.writeComment(repo, issue, id, body)),
       ),
 
     updateComment: (repo, id, body) =>
-      idempotent(send("updateComment", repo, "PATCH", `${base(repo)}/issues/comments/${id}`, { body }, 200)).pipe(Effect.asVoid),
+      idempotent(send("updateComment", repo, "PATCH", `${base(repo)}/issues/comments/${id}`, { body }, 200)).pipe(
+        Effect.tap(() => own.writeComment(repo, undefined, id, body)),
+        Effect.asVoid,
+      ),
   }
   return shape
 })
 
+
+const repoKey = (repo: Repo) => `${repo.owner}/${repo.name}`
+const targetKey = (t: Target) => `${repoKey(t.repo)}/${t.workflow}`
+
+const mergeBy = <A, K>(listed: ReadonlyArray<A>, mine: ReadonlyArray<A>, key: (a: A) => K): Array<A> => {
+  const seen = new Set(listed.map(key))
+  return [...listed, ...mine.filter((a) => !seen.has(key(a)))]
+}
+
+const ownWrites = () => {
+  const lists = new Map<string, Array<{ readonly value: unknown; readonly at: Millis }>>()
+  const bodies = new Map<CommentId, { readonly body: string; readonly at: Millis }>()
+  const add = (key: string, value: unknown) =>
+    Effect.map(Clock.currentTimeMillis, (at) => void lists.set(key, [...(lists.get(key) ?? []), { value, at }]))
+  const recent = <A>(key: string) =>
+    Effect.map(Clock.currentTimeMillis, (now) => {
+      const kept = (lists.get(key) ?? []).filter((w) => now - w.at < OWN_WRITE_TTL)
+      lists.set(key, kept)
+      return kept.map((w) => w.value as A)
+    })
+  return {
+    addRun: (target: Target, run: Run) => add(`runs ${targetKey(target)}`, run),
+    runs: (target: Target) => recent<Run>(`runs ${targetKey(target)}`),
+    addIssue: (repo: Repo, label: string, issue: Issue) => add(`issues ${repoKey(repo)} ${label}`, issue),
+    issues: (repo: Repo, label: string) => recent<Issue>(`issues ${repoKey(repo)} ${label}`),
+    writeComment: (repo: Repo, issue: IssueNumber | undefined, id: CommentId, body: string) =>
+      Effect.gen(function* () {
+        const at = yield* Clock.currentTimeMillis
+        bodies.set(id, { body, at })
+        if (issue !== undefined) yield* add(`comments ${repoKey(repo)}#${issue}`, id)
+      }),
+    // A comment body this process wrote recently beats a listed body that may predate the write.
+    comments: (repo: Repo, issue: IssueNumber, listed: ReadonlyArray<Comment>) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis
+        const fresh = (id: CommentId) => {
+          const b = bodies.get(id)
+          return b && now - b.at < OWN_WRITE_TTL ? b.body : undefined
+        }
+        const revised = listed.map((c) => ({ ...c, body: fresh(c.id) ?? c.body }))
+        const created = (yield* recent<CommentId>(`comments ${repoKey(repo)}#${issue}`)).flatMap((id): Array<Comment> => {
+          const body = fresh(id)
+          return body === undefined ? [] : [{ id, body, mine: true }]
+        })
+        return mergeBy(revised, created, (c) => c.id)
+      }),
+  }
+}
 
 interface Credentials {
   readonly token: (repo: Repo) => Effect.Effect<string, GitHubError>
@@ -354,8 +426,6 @@ const appCredentials = (auth: Extract<Auth, { _tag: "App" }>, exchange: Exchange
   const jwt = Effect.map(Clock.currentTimeMillis, (now) => `Bearer ${appJwt(auth.appId, pem, now)}`)
   const installations = new Map<string, number>()
   const tokens = new Map<number, { readonly token: string; readonly expiresAt: Millis }>()
-  const repoKey = (repo: Repo) => `${repo.owner}/${repo.name}`
-
   const installation = (repo: Repo) =>
     Effect.gen(function* () {
       const known = installations.get(repoKey(repo))
