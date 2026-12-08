@@ -68,11 +68,21 @@ export const appJwt = (appId: string, privateKeyPem: string, now: Millis): strin
   return `${unsigned}.${signature.toString("base64url")}`
 }
 
-interface Response {
+interface Reply {
   readonly status: number
   readonly headers: Headers.Headers
   readonly text: string
 }
+
+type Method = "GET" | "POST" | "PATCH"
+
+interface ExchangeOptions {
+  readonly body?: unknown
+  readonly accept?: string
+  readonly etag?: string
+}
+
+type Exchange = (op: string, method: Method, url: string, authorization: string, options?: ExchangeOptions) => Effect.Effect<Reply, GitHubError>
 
 interface Page {
   readonly text: string
@@ -129,7 +139,7 @@ const retryable = (e: GitHubError) => e.status === undefined || e.status === 429
 const idempotent = <A>(effect: Effect.Effect<A, GitHubError>) =>
   effect.pipe(Effect.retry({ schedule: Schedule.exponential("1 second"), times: 2, while: retryable }))
 
-const rateLimited = (res: Response) =>
+const rateLimited = (res: Reply) =>
   res.status === 429 ||
   (res.status === 403 && (Headers.get(res.headers, "x-ratelimit-remaining").pipe(Option.contains("0")) || Headers.has(res.headers, "retry-after")))
 
@@ -138,13 +148,7 @@ const make = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient
   const etags = new Map<string, { etag: string; page: Page; usedAt: number }>()
 
-  const exchange = (
-    op: string,
-    method: "GET" | "POST" | "PATCH",
-    url: string,
-    authorization: string,
-    options: { readonly body?: unknown; readonly accept?: string; readonly etag?: string } = {},
-  ): Effect.Effect<Response, GitHubError> => {
+  const exchange: Exchange = (op, method, url, authorization, options = {}) => {
     let request = HttpClientRequest.make(method)(url.startsWith("http") ? url : `${apiUrl}${url}`, {
       headers: {
         authorization,
@@ -156,7 +160,7 @@ const make = Effect.gen(function* () {
     })
     if (options.body !== undefined) request = HttpClientRequest.bodyJsonUnsafe(request, options.body)
     return client.execute(request).pipe(
-      Effect.flatMap((res) => Effect.map(res.text, (text): Response => ({ status: res.status, headers: res.headers, text }))),
+      Effect.flatMap((res) => Effect.map(res.text, (text): Reply => ({ status: res.status, headers: res.headers, text }))),
       Effect.timeout(REQUEST_TIMEOUT),
       Effect.mapError((e) => new GitHubError({ op, status: undefined, message: e.message })),
       Effect.tap((res) =>
@@ -175,9 +179,9 @@ const make = Effect.gen(function* () {
 
   const credentials = auth._tag === "Token" ? tokenCredentials(auth.token, exchange) : appCredentials(auth, exchange)
 
-  const failure = (op: string, res: Response) => new GitHubError({ op, status: res.status, message: errorMessage(res.text) })
+  const failure = (op: string, res: Reply) => new GitHubError({ op, status: res.status, message: errorMessage(res.text) })
 
-  const authorized = (op: string, repo: Repo, method: "GET" | "POST" | "PATCH", url: string, options?: Parameters<typeof exchange>[4]) =>
+  const authorized = (op: string, repo: Repo, method: Method, url: string, options?: ExchangeOptions) =>
     Effect.gen(function* () {
       const res = yield* exchange(op, method, url, `Bearer ${yield* credentials.token(repo)}`, options)
       if (res.status === 401) credentials.forget(repo)
@@ -316,13 +320,6 @@ const make = Effect.gen(function* () {
   return shape
 })
 
-type Exchange = (
-  op: string,
-  method: "GET" | "POST" | "PATCH",
-  url: string,
-  authorization: string,
-  options?: { readonly body?: unknown; readonly accept?: string },
-) => Effect.Effect<Response, GitHubError>
 
 interface Credentials {
   readonly token: (repo: Repo) => Effect.Effect<string, GitHubError>
@@ -330,7 +327,7 @@ interface Credentials {
   readonly forget: (repo: Repo) => void
 }
 
-const expect200 = <S extends Schema.Decoder<unknown>>(op: string, schema: S, expected = 200) => (res: Response) =>
+const expectStatus = <S extends Schema.Decoder<unknown>>(op: string, schema: S, expected = 200) => (res: Reply) =>
   res.status === expected
     ? decode(schema, op)(res.text)
     : Effect.fail(new GitHubError({ op, status: res.status, message: errorMessage(res.text) }))
@@ -346,7 +343,7 @@ const tokenCredentials = (token: Redacted.Redacted, exchange: Exchange): Credent
   const bearer = `Bearer ${Redacted.value(token)}`
   return {
     token: () => Effect.succeed(Redacted.value(token)),
-    login: memo(Effect.flatMap(exchange("login", "GET", "/user", bearer), expect200("login", WireLogin)).pipe(Effect.map((u) => u.login))),
+    login: memo(Effect.flatMap(exchange("login", "GET", "/user", bearer), expectStatus("login", WireLogin)).pipe(Effect.map((u) => u.login))),
     forget: () => {},
   }
 }
@@ -364,7 +361,7 @@ const appCredentials = (auth: Extract<Auth, { _tag: "App" }>, exchange: Exchange
       const known = installations.get(repoKey(repo))
       if (known !== undefined) return known
       const res = yield* exchange("installation", "GET", `/repos/${repo.owner}/${repo.name}/installation`, yield* jwt)
-      const { id } = yield* expect200("installation", WireInstallation)(res)
+      const { id } = yield* expectStatus("installation", WireInstallation)(res)
       installations.set(repoKey(repo), id)
       return id
     })
@@ -377,13 +374,13 @@ const appCredentials = (auth: Extract<Auth, { _tag: "App" }>, exchange: Exchange
         const cached = tokens.get(id)
         if (cached && now < cached.expiresAt - TOKEN_REFRESH_MARGIN) return cached.token
         const res = yield* exchange("accessToken", "POST", `/app/installations/${id}/access_tokens`, yield* jwt)
-        const created = yield* expect200("accessToken", WireAccessToken, 201)(res)
+        const created = yield* expectStatus("accessToken", WireAccessToken, 201)(res)
         tokens.set(id, { token: created.token, expiresAt: Date.parse(created.expires_at) })
         return created.token
       }),
     login: memo(
       Effect.flatMap(jwt, (bearer) => exchange("app", "GET", "/app", bearer)).pipe(
-        Effect.flatMap(expect200("app", WireApp)),
+        Effect.flatMap(expectStatus("app", WireApp)),
         Effect.map((app) => `${app.slug}[bot]`),
       ),
     ),
