@@ -2,7 +2,6 @@ import { Brand, type Duration } from "effect"
 
 export type Millis = number
 
-// Branded so a run's creation time can never be passed where a slot is expected.
 export type Slot = Brand.Branded<number, "Slot">
 export const Slot = Brand.nominal<Slot>()
 
@@ -29,7 +28,6 @@ export interface RunRef {
   readonly url: string
 }
 
-// github.ts drops every other run, including manual dispatches by humans.
 export interface Run extends RunRef {
   readonly createdAt: Millis
   readonly origin: "schedule" | "chronicle"
@@ -63,7 +61,7 @@ export interface LateOriginal {
   readonly arrivedAt: Millis
 }
 
-// Only definitive answers. A timeout, 5xx or 429 is a GitHubError, so it can never become a ledger fact.
+// Only definitive answers. An ambiguous failure is a GitHubError instead, so it can never become a ledger fact.
 export type DispatchOutcome =
   | { readonly _tag: "Created"; readonly run: RunRef }
   | { readonly _tag: "Rejected"; readonly status: number; readonly message: string }
