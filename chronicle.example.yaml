@@ -1,0 +1,10 @@
+# Each target is owner/repo/workflow-file. Chronicle never touches a workflow that is not listed.
+targets:
+  - your-org/billing/sync-ledger.yml
+  - your-org/infra/nightly-backup.yaml
+
+# Optional. Values are durations such as "90 seconds", "5 minutes" or "24 hours".
+timing:
+  tick: 60 seconds   # how often Chronicle compares slots with runs
+  grace: 5 minutes   # how late a GitHub schedule run may start and still count as on time
+  lookback: 24 hours # how far back each tick judges slots, so an outage shorter than this is fully recorded
